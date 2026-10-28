@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 
 	"github.com/pkg/errors"
@@ -33,25 +34,51 @@ func (s *Server) getPublicKey(name string) ([]byte, *model.AppError) {
 	return data, nil
 }
 
+var validPublicKeyName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.\-]*$`)
+
+// IsPluginPublicKeyFile reports whether name is one of the configured plugin signature public keys.
+func (a *App) IsPluginPublicKeyFile(name string) bool {
+	return slices.Contains(a.Config().PluginSettings.SignaturePublicKeyFiles, name)
+}
+
 // AddPublicKey will add plugin public key to the config. Overwrites the previous file
 func (a *App) AddPublicKey(name string, key io.Reader) *model.AppError {
 	if isSamlFile(&a.Config().SamlSettings, name) {
 		return model.NewAppError("AddPublicKey", "app.plugin.modify_saml.app_error", nil, "", http.StatusInternalServerError)
 	}
+	if !validPublicKeyName.MatchString(name) || name == "config.json" {
+		return model.NewAppError("AddPublicKey", "app.plugin.add_public_key.invalid_name.app_error", map[string]any{"Name": name}, "", http.StatusBadRequest)
+	}
+	if !a.IsPluginPublicKeyFile(name) {
+		exists, err := a.Srv().platform.HasConfigFile(name)
+		if err != nil {
+			return model.NewAppError("AddPublicKey", "app.plugin.write_file.read.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
+		}
+		if exists {
+			return model.NewAppError("AddPublicKey", "app.plugin.add_public_key.file_exists.app_error", map[string]any{"Name": name}, "", http.StatusConflict)
+		}
+	}
 	data, err := io.ReadAll(key)
 	if err != nil {
 		return model.NewAppError("AddPublicKey", "app.plugin.write_file.read.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
+	}
+	if err = validatePublicKey(data); err != nil {
+		return model.NewAppError("AddPublicKey", "app.plugin.add_public_key.invalid_key.app_error", nil, "", http.StatusBadRequest).Wrap(err)
 	}
 	err = a.Srv().platform.SetConfigFile(name, data)
 	if err != nil {
 		return model.NewAppError("AddPublicKey", "app.plugin.write_file.saving.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
-	a.UpdateConfig(func(cfg *model.Config) {
-		if !slices.Contains(cfg.PluginSettings.SignaturePublicKeyFiles, name) {
-			cfg.PluginSettings.SignaturePublicKeyFiles = append(cfg.PluginSettings.SignaturePublicKeyFiles, name)
-		}
-	})
+	if a.IsPluginPublicKeyFile(name) {
+		return nil
+	}
+
+	cfg := a.Config().Clone()
+	cfg.PluginSettings.SignaturePublicKeyFiles = append(cfg.PluginSettings.SignaturePublicKeyFiles, name)
+	if _, _, appErr := a.SaveConfig(cfg, true); appErr != nil {
+		return appErr
+	}
 
 	return nil
 }
@@ -62,13 +89,18 @@ func (a *App) DeletePublicKey(name string) *model.AppError {
 		return model.NewAppError("AddPublicKey", "app.plugin.modify_saml.app_error", nil, "", http.StatusInternalServerError)
 	}
 	filename := filepath.Base(name)
+
+	if a.IsPluginPublicKeyFile(filename) {
+		cfg := a.Config().Clone()
+		cfg.PluginSettings.SignaturePublicKeyFiles = utils.RemoveStringFromSlice(filename, cfg.PluginSettings.SignaturePublicKeyFiles)
+		if _, _, appErr := a.SaveConfig(cfg, true); appErr != nil {
+			return appErr
+		}
+	}
+
 	if err := a.Srv().platform.RemoveConfigFile(filename); err != nil {
 		return model.NewAppError("DeletePublicKey", "app.plugin.delete_public_key.delete.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
-
-	a.UpdateConfig(func(cfg *model.Config) {
-		cfg.PluginSettings.SignaturePublicKeyFiles = utils.RemoveStringFromSlice(filename, cfg.PluginSettings.SignaturePublicKeyFiles)
-	})
 
 	return nil
 }
@@ -116,6 +148,26 @@ func (ch *Channels) verifyPlugin(logger *mlog.Logger, plugin, signature io.ReadS
 	}
 
 	return model.NewAppError("VerifyPlugin", "api.plugin.verify_plugin.app_error", nil, "", http.StatusInternalServerError)
+}
+
+func validatePublicKey(data []byte) error {
+	pk, err := decodeIfArmored(bytes.NewReader(data))
+	if err != nil {
+		return errors.Wrap(err, "can't decode public key")
+	}
+	keyring, err := openpgp.ReadKeyRing(pk)
+	if err != nil {
+		return errors.Wrap(err, "can't read public key")
+	}
+	if len(keyring) == 0 {
+		return errors.New("no public keys found")
+	}
+	for _, entity := range keyring {
+		if entity.PrivateKey != nil {
+			return errors.New("refusing to store a private key")
+		}
+	}
+	return nil
 }
 
 func verifySignature(publicKey, message, signature io.Reader) error {
